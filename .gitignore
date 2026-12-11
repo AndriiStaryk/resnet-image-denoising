@@ -1,0 +1,42 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Datasets, checkpoints, and experiment outputs (anchored to repo root so src/data/ is tracked!)
+/data/
+/datasets/
+/checkpoints/
+/outputs/
+/results/
+/wandb/
+*.pt
+*.pth
+*.ckpt
+*.zip
+*.tar
+*.tar.gz
+
+# Jupyter notebook checkpoints
+.ipynb_checkpoints/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Credentials (never commit keys)
+kaggle.json
+.env

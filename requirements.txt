@@ -1,0 +1,24 @@
+# Core Deep Learning (pre-installed in Google Colab; kept unpinned for CUDA compatibility)
+torch>=2.2.0
+torchvision>=0.17.0
+
+# Image Processing & Scientific Computing
+numpy>=1.24.0
+pillow>=10.0.0
+scikit-image>=0.22.0
+
+# Classical Baseline & Perceptual / Complexity Metrics
+bm3d>=4.0.1
+lpips>=0.1.4
+thop>=0.1.1.post2209072238
+
+# Configuration, CLI, Visualization & Experiment Tracking
+pyyaml>=6.0.1
+tqdm>=4.66.0
+matplotlib>=3.8.0
+wandb>=0.16.0
+
+# Dataset Download Helpers (HuggingFace / Kaggle / Google Drive)
+datasets>=2.18.0
+kaggle>=1.6.0
+gdown>=5.1.0

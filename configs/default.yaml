@@ -1,0 +1,48 @@
+# Default configuration for ResNet Image Denoising experiments (Colab L4 GPU defaults)
+
+experiment_name: "exp1_resnet17_sigma25"
+seed: 42
+
+data:
+  data_root: "/content/data"
+  train_dir: "/content/data/DIV2K/train"
+  val_dir: "/content/data/CBSD68"
+  patch_size: 128
+  patches_per_image: 8
+  noise_mode: "fixed"       # Options: "fixed", "blind", "paired"
+  sigma: 25.0               # Used when noise_mode == "fixed" (on [0, 255] intensity scale)
+  sigma_min: 5.0            # Used when noise_mode == "blind"
+  sigma_max: 55.0           # Used when noise_mode == "blind"
+  batch_size: 32
+  num_workers: 4
+  pin_memory: true
+
+model:
+  name: "resnet_denoiser"   # Options: "plain_cnn", "dncnn", "resnet_denoiser", "res_unet", "nafnet_lite", "bm3d"
+  in_channels: 3
+  out_channels: 3
+  hidden_channels: 64
+  depth: 17                 # Supported standard depths for Exp 1: 8, 17, 26
+  use_batchnorm: true
+
+train:
+  epochs: 50
+  learning_rate: 1.0e-3
+  min_learning_rate: 1.0e-6
+  weight_decay: 1.0e-4
+  loss_name: "mse"          # Options: "mse", "charbonnier", "l1_ssim"
+  ssim_weight: 0.1          # Weight for (1 - SSIM) when loss_name == "l1_ssim"
+  charbonnier_eps: 1.0e-3   # Epsilon for Charbonnier loss
+  grad_clip_norm: 1.0
+  mixed_precision: "bfloat16" # Options: "bfloat16", "float16", "none"
+  checkpoint_dir: "/content/drive/MyDrive/resnet-image-denoising/checkpoints"
+  save_every_epochs: 5
+  val_every_epochs: 1
+  log_grad_norms: false     # Enable true for Experiment 1 (tracks per-layer L2 gradient norms)
+
+wandb:
+  enabled: false
+  project: "resnet-image-denoising"
+  entity: null
+  run_name: null
+  tags: []
