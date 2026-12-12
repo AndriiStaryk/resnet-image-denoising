@@ -9,7 +9,13 @@ Supported datasets:
 
 Usage examples:
   python -m src.data.download_datasets --data-root /content/data --datasets div2k cbsd68 kodak24 urban100
-  python -m src.data.download_datasets --data-root /content/data --datasets sidd --prepare-sidd
+  python -m src.data.download_datasets --data-root /content/data --datasets sidd \
+      --sidd-zip /content/drive/MyDrive/datasets/SIDD_Small_sRGB_Only.zip
+
+  # Recommended in Colab: keep downloaded archives on Google Drive so later sessions copy them
+  # from Drive (fast) instead of re-downloading 3.5 GB of DIV2K from the ETH server.
+  python -m src.data.download_datasets --data-root /content/data --datasets all_synthetic \
+      --cache-dir /content/drive/MyDrive/datasets_cache
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ import random
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
@@ -40,9 +47,13 @@ CBSD68_GITHUB_ZIP_URL = (
     "https://github.com/clausmichele/CBSD68-dataset/archive/refs/heads/master.zip"
 )
 KODAK_BASE_URL = "http://r0k.us/graphics/kodak/kodak"
-URBAN100_HF_ZIP_URL = (
-    "https://huggingface.co/datasets/eugenesiow/Urban100/resolve/main/data/Urban100_HR.zip"
+# NOTE: the `.zip` variant of this URL returns HTTP 404; the archive is published as `.tar.gz`.
+URBAN100_HF_ARCHIVE_URL = (
+    "https://huggingface.co/datasets/eugenesiow/Urban100/resolve/main/data/Urban100_HR.tar.gz"
 )
+# NOTE: this Kaggle slug could not be verified (its page returned HTTP 404 in Dec 2026).
+# Preferred route: download `SIDD_Small_sRGB_Only.zip` (~6 GB) from the official SIDD page
+# (https://abdokamel.github.io/sidd), put it on Google Drive and pass `--sidd-zip <path>`.
 DEFAULT_SIDD_KAGGLE_SLUG = "rajat95gupta/smartphone-image-denoising-dataset"
 
 
@@ -134,7 +145,75 @@ def _extract_matching_images_from_zip(
     return extracted_count
 
 
-def download_div2k(data_root: Path, include_val: bool = True) -> None:
+def _extract_matching_images_from_tar(
+    tar_path: Path,
+    target_dir: Path,
+    required_path_substring: Optional[str] = None,
+) -> int:
+    """Extract image files from a `.tar` / `.tar.gz` archive flat into `target_dir` (by basename)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    extracted_count = 0
+    with tarfile.open(tar_path, "r:*") as archive:
+        for member in archive.getmembers():
+            if not member.isfile():
+                continue
+            member_path = Path(member.name)
+            if member_path.name.startswith(".") or "__MACOSX" in member.name:
+                continue
+            if member_path.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            if required_path_substring is not None and required_path_substring not in member.name:
+                continue
+            src_stream = archive.extractfile(member)
+            if src_stream is None:
+                continue
+            with src_stream, (target_dir / member_path.name).open("wb") as dst_stream:
+                shutil.copyfileobj(src_stream, dst_stream)
+            extracted_count += 1
+    return extracted_count
+
+
+def _extract_images(
+    archive_path: Path,
+    target_dir: Path,
+    required_path_substring: Optional[str] = None,
+) -> int:
+    """Dispatch to zip or tar extraction based on the archive file name."""
+    name = archive_path.name.lower()
+    if name.endswith(".zip"):
+        return _extract_matching_images_from_zip(archive_path, target_dir, required_path_substring)
+    if name.endswith((".tar", ".tar.gz", ".tgz")):
+        return _extract_matching_images_from_tar(archive_path, target_dir, required_path_substring)
+    raise ValueError(f"Unsupported archive format: {archive_path}")
+
+
+def _fetch_archive(
+    url: str,
+    filename: str,
+    tmp_dir: Path,
+    cache_dir: Optional[Path] = None,
+) -> Path:
+    """Return a local path to `filename`, reusing/filling an optional persistent `cache_dir`.
+
+    With `cache_dir` on Google Drive, the archive is downloaded from the internet only once;
+    later Colab sessions copy it from Drive to the fast local disk instead.
+    """
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached = cache_dir / filename
+        if cached.is_file() and cached.stat().st_size > 0:
+            local_copy = tmp_dir / filename
+            print(f"[cache] Copying {cached} -> {local_copy}")
+            shutil.copyfile(cached, local_copy)
+            return local_copy
+        downloaded = download_file(url, tmp_dir / filename, description=filename)
+        print(f"[cache] Saving archive to {cached} for future sessions")
+        shutil.copyfile(downloaded, cached)
+        return downloaded
+    return download_file(url, tmp_dir / filename, description=filename)
+
+
+def download_div2k(data_root: Path, include_val: bool = True, cache_dir: Optional[Path] = None) -> None:
     """Download and extract DIV2K high-resolution training (800) and validation (100) sets."""
     train_dir = data_root / "DIV2K" / "train"
     val_dir = data_root / "DIV2K" / "val"
@@ -144,9 +223,8 @@ def download_div2k(data_root: Path, include_val: bool = True) -> None:
     else:
         print(f"[DIV2K-train] Downloading to {train_dir} ...")
         with tempfile.TemporaryDirectory() as tmp_dir:
-            zip_path = Path(tmp_dir) / "DIV2K_train_HR.zip"
-            download_file(DIV2K_TRAIN_URL, zip_path, description="DIV2K_train_HR.zip")
-            extracted = _extract_matching_images_from_zip(zip_path, train_dir)
+            zip_path = _fetch_archive(DIV2K_TRAIN_URL, "DIV2K_train_HR.zip", Path(tmp_dir), cache_dir)
+            extracted = _extract_images(zip_path, train_dir)
             print(f"[DIV2K-train] Extracted {extracted} images to {train_dir}")
 
     if include_val:
@@ -155,13 +233,12 @@ def download_div2k(data_root: Path, include_val: bool = True) -> None:
         else:
             print(f"[DIV2K-val] Downloading to {val_dir} ...")
             with tempfile.TemporaryDirectory() as tmp_dir:
-                zip_path = Path(tmp_dir) / "DIV2K_valid_HR.zip"
-                download_file(DIV2K_VAL_URL, zip_path, description="DIV2K_valid_HR.zip")
-                extracted = _extract_matching_images_from_zip(zip_path, val_dir)
+                zip_path = _fetch_archive(DIV2K_VAL_URL, "DIV2K_valid_HR.zip", Path(tmp_dir), cache_dir)
+                extracted = _extract_images(zip_path, val_dir)
                 print(f"[DIV2K-val] Extracted {extracted} images to {val_dir}")
 
 
-def download_cbsd68(data_root: Path) -> None:
+def download_cbsd68(data_root: Path, cache_dir: Optional[Path] = None) -> None:
     """Download the 68 clean lossless images of the CBSD68 benchmark."""
     cbsd_dir = data_root / "CBSD68"
     if count_images_in_dir(cbsd_dir) >= 68:
@@ -170,10 +247,9 @@ def download_cbsd68(data_root: Path) -> None:
 
     print(f"[CBSD68] Downloading clean ground-truth images to {cbsd_dir} ...")
     with tempfile.TemporaryDirectory() as tmp_dir:
-        zip_path = Path(tmp_dir) / "CBSD68.zip"
-        download_file(CBSD68_GITHUB_ZIP_URL, zip_path, description="CBSD68.zip")
+        zip_path = _fetch_archive(CBSD68_GITHUB_ZIP_URL, "CBSD68.zip", Path(tmp_dir), cache_dir)
         # Filter strictly to `original_png` so pre-noised folders inside the mirror repo are excluded.
-        extracted = _extract_matching_images_from_zip(
+        extracted = _extract_images(
             zip_path,
             cbsd_dir,
             required_path_substring="original_png",
@@ -205,7 +281,7 @@ def download_kodak24(data_root: Path) -> None:
     print(f"[Kodak24] Ready ({count_images_in_dir(kodak_dir)} images) at {kodak_dir}")
 
 
-def download_urban100(data_root: Path) -> None:
+def download_urban100(data_root: Path, cache_dir: Optional[Path] = None) -> None:
     """Download the 100 clean high-resolution architectural images of Urban100."""
     urban_dir = data_root / "Urban100"
     if count_images_in_dir(urban_dir) >= 100:
@@ -215,9 +291,10 @@ def download_urban100(data_root: Path) -> None:
     print(f"[Urban100] Downloading clean HR images to {urban_dir} ...")
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            zip_path = Path(tmp_dir) / "Urban100_HR.zip"
-            download_file(URBAN100_HF_ZIP_URL, zip_path, description="Urban100_HR.zip")
-            extracted = _extract_matching_images_from_zip(zip_path, urban_dir)
+            archive_path = _fetch_archive(
+                URBAN100_HF_ARCHIVE_URL, "Urban100_HR.tar.gz", Path(tmp_dir), cache_dir
+            )
+            extracted = _extract_images(archive_path, urban_dir)
             print(f"[Urban100] Extracted {extracted} images to {urban_dir}")
     except Exception as error:
         print(
@@ -238,8 +315,9 @@ def _discover_raw_sidd_scene_pairs(raw_sidd_root: Path) -> list[tuple[Path, Path
         expected_gt_name = noisy_path.name.replace("NOISY_SRGB", "GT_SRGB")
         gt_path = noisy_path.with_name(expected_gt_name)
         if gt_path.is_file():
-            scene_id = f"{noisy_path.parent.name}_{noisy_path.stem}"
-            pairs.append((noisy_path, gt_path, scene_id))
+            # Unique capture id, e.g. "0001_001_S6_00100_00060_3200_L" (one capture per folder).
+            capture_id = f"{noisy_path.parent.name}_{noisy_path.stem}"
+            pairs.append((noisy_path, gt_path, capture_id))
 
     if pairs:
         return pairs
@@ -260,6 +338,21 @@ def _discover_raw_sidd_scene_pairs(raw_sidd_root: Path) -> list[tuple[Path, Path
     return pairs
 
 
+def sidd_scene_number(capture_id: str) -> str:
+    """Return the physical scene number of a SIDD capture.
+
+    SIDD folder names follow `<instance>_<scene>_<phone>_<ISO>_<shutter>_<temperature>_<brightness>`,
+    e.g. `0001_001_S6_00100_00060_3200_L` -> scene `"001"`. SIDD contains only ~10 physical scenes,
+    each photographed many times with different phones / ISO / lighting. Splitting by capture
+    folder therefore leaks the same scene content into both train and val; we split by scene.
+    Falls back to the full capture id when the name does not follow the convention.
+    """
+    parts = capture_id.split("_")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return parts[1]
+    return capture_id
+
+
 def prepare_sidd_splits(
     raw_sidd_dir: Path,
     output_sidd_dir: Path,
@@ -273,7 +366,8 @@ def prepare_sidd_splits(
 
     Full-resolution SIDD smartphone images (~4000x3000) are slow to decode repeatedly
     during random-patch training. This helper:
-      1. Splits scenes deterministically into train (80%) and val (20%) with zero scene overlap.
+      1. Splits *physical scenes* (see `sidd_scene_number`) deterministically into train / val
+         (~`val_ratio` of the scenes go to val), so no scene appears in both splits.
       2. Pre-tiles training scenes into `train_tile_size x train_tile_size` PNGs under
          `<output_sidd_dir>/train/{noisy,clean}/`.
       3. Extracts deterministic `val_patch_size x val_patch_size` validation patches under
@@ -298,13 +392,23 @@ def prepare_sidd_splits(
             "Please check the extracted directory structure."
         )
 
+    scenes = sorted({sidd_scene_number(capture_id) for _, _, capture_id in pairs})
+    if len(scenes) < 2:
+        raise ValueError(
+            f"Need at least 2 distinct SIDD scenes for a leak-free split, found {scenes}."
+        )
     rng = random.Random(seed)
-    shuffled_pairs = list(pairs)
-    rng.shuffle(shuffled_pairs)
+    shuffled_scenes = list(scenes)
+    rng.shuffle(shuffled_scenes)
+    num_val_scenes = min(len(scenes) - 1, max(1, int(round(len(scenes) * val_ratio))))
+    val_scenes = set(shuffled_scenes[:num_val_scenes])
 
-    num_val = max(1, int(round(len(shuffled_pairs) * val_ratio)))
-    val_pairs = shuffled_pairs[:num_val]
-    train_pairs = shuffled_pairs[num_val:]
+    val_pairs = [pair for pair in pairs if sidd_scene_number(pair[2]) in val_scenes]
+    train_pairs = [pair for pair in pairs if sidd_scene_number(pair[2]) not in val_scenes]
+    print(
+        f"[SIDD-Small] {len(scenes)} physical scenes -> val scenes {sorted(val_scenes)} "
+        f"({len(val_pairs)} captures), train {len(train_pairs)} captures."
+    )
 
     for directory in (train_noisy_dir, train_clean_dir, val_noisy_dir, val_clean_dir):
         directory.mkdir(parents=True, exist_ok=True)
@@ -373,10 +477,19 @@ def download_sidd_small(
     kaggle_slug: str = DEFAULT_SIDD_KAGGLE_SLUG,
     prepare_splits: bool = True,
     seed: int = 42,
+    sidd_zip: Optional[Path] = None,
 ) -> None:
-    """Download SIDD-Small via Kaggle CLI (if credentials exist) and prepare train/val splits."""
+    """Prepare SIDD-Small from a local official zip (preferred) or via Kaggle CLI, then split it."""
     sidd_dir = data_root / "SIDD_Small"
     raw_dir = sidd_dir / "raw"
+
+    if sidd_zip is not None and not _discover_raw_sidd_scene_pairs(raw_dir):
+        if not Path(sidd_zip).is_file():
+            raise FileNotFoundError(f"--sidd-zip file not found: {sidd_zip}")
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[SIDD-Small] Extracting {sidd_zip} -> {raw_dir} ...")
+        with zipfile.ZipFile(sidd_zip, "r") as archive:
+            archive.extractall(raw_dir)
 
     if (
         count_images_in_dir(sidd_dir / "train" / "noisy") > 0
@@ -433,6 +546,8 @@ def download_selected_datasets(
     sidd_kaggle_slug: str = DEFAULT_SIDD_KAGGLE_SLUG,
     prepare_sidd: bool = True,
     seed: int = 42,
+    cache_dir: Optional[Path] = None,
+    sidd_zip: Optional[Path] = None,
 ) -> None:
     """Dispatch downloads for all requested dataset identifiers."""
     data_root = Path(data_root)
@@ -451,19 +566,20 @@ def download_selected_datasets(
         seen.add(name)
 
         if name == "div2k":
-            download_div2k(data_root=data_root, include_val=True)
+            download_div2k(data_root=data_root, include_val=True, cache_dir=cache_dir)
         elif name == "cbsd68":
-            download_cbsd68(data_root=data_root)
+            download_cbsd68(data_root=data_root, cache_dir=cache_dir)
         elif name == "kodak24":
             download_kodak24(data_root=data_root)
         elif name == "urban100":
-            download_urban100(data_root=data_root)
+            download_urban100(data_root=data_root, cache_dir=cache_dir)
         elif name == "sidd":
             download_sidd_small(
                 data_root=data_root,
                 kaggle_slug=sidd_kaggle_slug,
                 prepare_splits=prepare_sidd,
                 seed=seed,
+                sidd_zip=sidd_zip,
             )
         else:
             raise ValueError(
@@ -497,6 +613,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Kaggle dataset slug used when downloading SIDD-Small.",
     )
     parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Persistent archive cache (e.g. /content/drive/MyDrive/datasets_cache). Archives are "
+        "downloaded once and copied from here in later Colab sessions.",
+    )
+    parser.add_argument(
+        "--sidd-zip",
+        type=Path,
+        default=None,
+        help="Path to the official SIDD_Small_sRGB_Only.zip (e.g. on Google Drive). Preferred over Kaggle.",
+    )
+    parser.add_argument(
         "--no-prepare-sidd",
         action="store_true",
         help="Skip tiling/splitting SIDD-Small after raw extraction.",
@@ -519,6 +648,8 @@ def main() -> None:
         sidd_kaggle_slug=args.sidd_kaggle_slug,
         prepare_sidd=not args.no_prepare_sidd,
         seed=args.seed,
+        cache_dir=args.cache_dir,
+        sidd_zip=args.sidd_zip,
     )
 
 

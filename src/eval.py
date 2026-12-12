@@ -44,7 +44,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.config import PrecisionMode
 from src.data.denoising_dataset import build_eval_dataloader
 from src.metrics import (
-    compute_gflops,
+    compute_gmacs,
     compute_lpips,
     compute_psnr,
     compute_ssim,
@@ -82,7 +82,7 @@ def evaluate_denoiser(
     sigma: float = 25.0,
     seed: int = 42,
     device: torch.device | str = "auto",
-    mixed_precision: PrecisionMode = "bfloat16",
+    mixed_precision: PrecisionMode = "none",
     checkpoint_path: Optional[Path | str] = None,
     output_json: Optional[Path | str] = None,
     compute_lpips_metric: bool = True,
@@ -94,8 +94,15 @@ def evaluate_denoiser(
     num_workers: int = 2,
     max_images: Optional[int] = None,
     show_progress: bool = True,
+    latency_mixed_precision: PrecisionMode = "bfloat16",
+    quantize_output: bool = True,
 ) -> dict[str, Any]:
-    """Run deterministic end-to-end denoising evaluation and engineering profiling."""
+    """Run deterministic end-to-end denoising evaluation and engineering profiling.
+
+    Quality metrics are computed in full fp32 by default (`mixed_precision="none"`) and on the
+    8-bit-quantized output (`quantize_output=True`), as is standard in denoising papers. Latency
+    is benchmarked separately with `latency_mixed_precision` (bf16 = realistic deployment speed).
+    """
     seed_everything(seed, deterministic_cudnn=True)
     target_device = _resolve_device(str(device))
 
@@ -143,6 +150,8 @@ def evaluate_denoiser(
                 restored = model.denoise(noisy_dev, sigma=eval_sigma_arg, clamp_output=True)
 
             restored_f32 = restored.float()
+            if quantize_output:
+                restored_f32 = torch.round(restored_f32 * 255.0) / 255.0
             img_psnr = compute_psnr(restored_f32, clean_dev)
             img_ssim = compute_ssim(restored_f32, clean_dev)
             img_lpips: Optional[float] = None
@@ -172,12 +181,17 @@ def evaluate_denoiser(
         raise RuntimeError(f"Evaluation produced 0 images from dataset_dir='{dataset_dir}'.")
 
     param_stats = count_parameters(model)
-    gflops_val = compute_gflops(
+    gmacs_val = compute_gmacs(
         model,
         input_resolution=gflops_resolution,
         device=target_device,
     )
 
+    _, latency_use_amp, latency_amp_dtype = _resolve_amp_context(
+        device=target_device,
+        mixed_precision=latency_mixed_precision,
+        is_trainable=is_trainable,
+    )
     latency_stats: Optional[dict[str, float]] = None
     if latency_resolution is not None:
         latency_stats = measure_inference_latency_ms(
@@ -186,8 +200,8 @@ def evaluate_denoiser(
             device=target_device,
             warmup_runs=latency_warmup_runs,
             timed_runs=latency_timed_runs,
-            use_amp=use_amp,
-            amp_dtype=amp_dtype,
+            use_amp=latency_use_amp,
+            amp_dtype=latency_amp_dtype,
             sigma=sigma,
         )
 
@@ -205,6 +219,8 @@ def evaluate_denoiser(
         "seed": int(seed),
         "device": str(target_device),
         "mixed_precision": mixed_precision if use_amp else "none",
+        "latency_mixed_precision": latency_mixed_precision if latency_use_amp else "none",
+        "quantized_8bit_output": bool(quantize_output),
         "num_images": len(per_image_records),
         "summary": {
             "psnr_db": round(avg_psnr, 4),
@@ -213,7 +229,9 @@ def evaluate_denoiser(
             "params_millions": round(float(param_stats["params_millions"]), 4),
             "total_params": int(param_stats["total_params"]),
             "trainable_params": int(param_stats["trainable_params"]),
-            "gflops": round(gflops_val, 4) if gflops_val is not None else None,
+            # GFLOPs = 2 x GMACs (thop counts multiply-accumulates).
+            "gmacs": round(gmacs_val, 4) if gmacs_val is not None else None,
+            "gflops": round(2.0 * gmacs_val, 4) if gmacs_val is not None else None,
             "gflops_input_resolution": list(gflops_resolution),
             "latency_1080p_ms": (
                 round(latency_stats["mean_ms"], 3) if latency_stats is not None else None
@@ -295,8 +313,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mixed-precision",
         type=str,
         choices=["bfloat16", "float16", "none"],
+        default="none",
+        help="Autocast precision for quality metrics (default: none = fp32, use for final tables).",
+    )
+    parser.add_argument(
+        "--latency-mixed-precision",
+        type=str,
+        choices=["bfloat16", "float16", "none"],
         default="bfloat16",
-        help="CUDA autocast precision mode during evaluation (default: bfloat16).",
+        help="Autocast precision for the 1080p latency benchmark (default: bfloat16).",
+    )
+    parser.add_argument(
+        "--no-quantize",
+        action="store_true",
+        help="Do not round restored images to 8-bit before computing PSNR/SSIM/LPIPS.",
     )
     parser.add_argument(
         "--no-lpips",
@@ -374,6 +404,8 @@ def main() -> None:
         num_workers=args.num_workers,
         max_images=args.max_images,
         show_progress=True,
+        latency_mixed_precision=args.latency_mixed_precision,
+        quantize_output=not args.no_quantize,
     )
 
     summary = report["summary"]
@@ -385,7 +417,7 @@ def main() -> None:
         f"  SSIM         : {summary['ssim']:.4f}\n"
         f"  LPIPS        : {summary['lpips']}\n"
         f"  Params (M)   : {summary['params_millions']:.3f} M\n"
-        f"  GFLOPs (256) : {summary['gflops']}\n"
+        f"  GFLOPs (256) : {summary['gflops']} (GMACs: {summary['gmacs']})\n"
         f"  Latency 1080p: {summary['latency_1080p_ms']} ms\n"
         f"  Report saved : {args.output_json}"
     )

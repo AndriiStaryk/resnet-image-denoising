@@ -14,7 +14,7 @@ class PlainCNN(BaseDenoiser):
     """Plain feed-forward convolutional network predicting the clean image directly: $\\hat{x} = F(y)$.
 
     Used in Experiment 1 & 2 as the non-residual control architecture to demonstrate the
-    degradation problem (He et al., 2015) as depth scales across 8, 17, and 26 layers.
+    degradation problem (He et al., 2015) as depth scales (Exp 1 sweep: 10, 18, 34, 50 layers).
     Total number of `Conv2d` layers is strictly equal to `depth`.
     """
 

@@ -1,13 +1,12 @@
 """Unified CLI training script for ResNet Image Denoising experiments (Colab L4 + bfloat16 ready).
 
 Examples:
-  # Experiment 1: Train PlainCNN vs ResNetDenoiser at depth 26 with gradient-norm tracking
-  python train.py \
-      --config configs/default.yaml \
-      --experiment-name exp1_plain26_sigma25 \
-      --model plain_cnn --depth 26 \
-      --noise-mode fixed --sigma 25 \
-      --log-grad-norms
+  # Experiment 1: PlainCNN vs ResNet (local skips only, same target) at depth 50
+  python train.py --experiment-name exp1_plain50_s25 --model plain_cnn --depth 50 --log-grad-norms
+  python train.py --experiment-name exp1_resnetlocal50_s25 --model resnet_denoiser --depth 50 \
+      --no-global-residual --log-grad-norms
+
+  # Whole experiment queues (auto-resume, auto-eval) are easier: see scripts/run_queue.py
 
   # Experiment 2: Blind denoising (sigma ~ Uniform[5, 55]) with NAFNetLite
   python train.py \
@@ -32,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -50,7 +50,7 @@ from src.metrics import compute_psnr, compute_ssim, count_parameters
 from src.models.base import BaseDenoiser
 from src.models.registry import build_model, list_registered_models
 from src.utils.checkpoints import load_checkpoint, save_checkpoint
-from src.utils.gradients import GradientNormTracker, compute_total_gradient_norm
+from src.utils.gradients import GradientNormTracker
 from src.utils.seed import seed_everything
 
 
@@ -96,6 +96,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sigma-max", type=float, default=None, help="Override blind max sigma.")
     parser.add_argument("--batch-size", type=int, default=None, help="Override training batch size.")
     parser.add_argument("--num-workers", type=int, default=None, help="Override DataLoader num_workers.")
+    parser.add_argument(
+        "--val-crop-size",
+        type=int,
+        default=None,
+        help="Validation center crop size (0 = full resolution).",
+    )
+    parser.add_argument(
+        "--val-max-images",
+        type=int,
+        default=None,
+        help="Number of validation images to use (0 = all).",
+    )
+    parser.add_argument(
+        "--no-ram-cache",
+        action="store_true",
+        help="Disable the uint8 RAM image cache (only for low-RAM runtimes; much slower).",
+    )
 
     # Model overrides
     parser.add_argument(
@@ -115,6 +132,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-batchnorm",
         action="store_true",
         help="Disable BatchNorm layers in PlainCNN / DnCNN / ResNetDenoiser.",
+    )
+    parser.add_argument(
+        "--no-global-residual",
+        action="store_true",
+        help="ResNetDenoiser only: predict the clean image directly (local skips only), "
+        "i.e. the exact He et al. (2015) counterpart of PlainCNN.",
     )
 
     # Training overrides
@@ -168,6 +191,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Record per-layer L2 gradient norms across epochs (for Experiment 1).",
     )
+    parser.add_argument(
+        "--grad-norm-every",
+        type=int,
+        default=None,
+        help="Sample per-layer gradient norms every N steps (default: 20).",
+    )
+    parser.add_argument(
+        "--no-channels-last",
+        action="store_true",
+        help="Disable NHWC (channels_last) memory format.",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Wrap the model with torch.compile (longer start-up, usually faster steps on L4/A100).",
+    )
 
     # W&B & runtime flags
     parser.add_argument("--use-wandb", action="store_true", help="Enable Weights & Biases logging.")
@@ -214,6 +253,12 @@ def apply_cli_overrides(config: ExperimentConfig, args: argparse.Namespace) -> E
         config.data.batch_size = args.batch_size
     if args.num_workers is not None:
         config.data.num_workers = args.num_workers
+    if args.val_crop_size is not None:
+        config.data.val_crop_size = args.val_crop_size
+    if args.val_max_images is not None:
+        config.data.val_max_images = args.val_max_images
+    if args.no_ram_cache:
+        config.data.cache_in_ram = False
 
     if args.model is not None:
         config.model.name = args.model
@@ -223,6 +268,10 @@ def apply_cli_overrides(config: ExperimentConfig, args: argparse.Namespace) -> E
         config.model.hidden_channels = args.hidden_channels
     if args.no_batchnorm:
         config.model.use_batchnorm = False
+    if args.no_global_residual:
+        if config.model.name.strip().lower() not in ("resnet_denoiser", "resnet", "resnetdenoiser"):
+            raise ValueError("--no-global-residual is only supported for --model resnet_denoiser.")
+        config.model.extra_kwargs["global_residual"] = False
 
     if args.epochs is not None:
         config.train.epochs = args.epochs
@@ -246,6 +295,12 @@ def apply_cli_overrides(config: ExperimentConfig, args: argparse.Namespace) -> E
         config.train.save_every_epochs = args.save_every_epochs
     if args.log_grad_norms:
         config.train.log_grad_norms = True
+    if args.grad_norm_every is not None:
+        config.train.grad_norm_every = args.grad_norm_every
+    if args.no_channels_last:
+        config.train.channels_last = False
+    if args.compile:
+        config.train.compile_model = True
 
     if args.use_wandb:
         config.wandb.enabled = True
@@ -267,8 +322,9 @@ def validate_one_epoch(
     device: torch.device,
     autocast_ctx: Any,
     max_batches: Optional[int] = None,
+    memory_format: torch.memory_format = torch.contiguous_format,
 ) -> dict[str, float]:
-    """Evaluate validation loss, PSNR, and SSIM deterministically."""
+    """Evaluate validation loss, PSNR, and SSIM deterministically (metrics averaged per image)."""
     model.eval()
     val_loss_sum = 0.0
     val_psnr_sum = 0.0
@@ -280,18 +336,20 @@ def validate_one_epoch(
             if max_batches is not None and step_idx >= max_batches:
                 break
 
-            noisy = batch["noisy"].to(device, non_blocking=True)
+            noisy = batch["noisy"].to(device, non_blocking=True).contiguous(memory_format=memory_format)
             clean = batch["clean"].to(device, non_blocking=True)
+            batch_n = int(noisy.shape[0])
 
             with autocast_ctx:
                 raw_pred = model(noisy)
                 loss = criterion(raw_pred, clean)
 
-            clamped_pred = torch.clamp(raw_pred.float(), 0.0, 1.0)
-            val_loss_sum += float(loss.item())
-            val_psnr_sum += compute_psnr(clamped_pred, clean)
-            val_ssim_sum += compute_ssim(clamped_pred, clean)
-            count += 1
+            clamped_pred = torch.clamp(raw_pred.float(), 0.0, 1.0).contiguous()
+            # compute_psnr / compute_ssim return the mean over the batch -> weight by batch size.
+            val_loss_sum += float(loss.item()) * batch_n
+            val_psnr_sum += compute_psnr(clamped_pred, clean) * batch_n
+            val_ssim_sum += compute_ssim(clamped_pred, clean) * batch_n
+            count += batch_n
 
     denom = max(1, count)
     return {
@@ -318,6 +376,10 @@ def run_training(
             "Evaluate it directly with `python -m src.eval --model bm3d ...`."
         )
     model = model.to(device)
+    use_channels_last = config.train.channels_last and device.type == "cuda"
+    memory_format = torch.channels_last if use_channels_last else torch.contiguous_format
+    if use_channels_last:
+        model = model.to(memory_format=torch.channels_last)
 
     param_info = count_parameters(model)
     print(
@@ -395,6 +457,23 @@ def run_training(
         GradientNormTracker(conv_weights_only=True) if config.train.log_grad_norms else None
     )
 
+    history: list[dict[str, Any]] = []
+    history_path = run_dir / "training_history.json"
+    grad_norms_path = run_dir / "gradient_norms.json"
+    if resume_path is not None:
+        # Keep the epochs recorded before the Colab disconnect instead of overwriting them.
+        if history_path.is_file():
+            with history_path.open("r", encoding="utf-8") as handle:
+                history = [rec for rec in json.load(handle) if int(rec["epoch"]) < start_epoch]
+        if grad_tracker is not None and grad_norms_path.is_file():
+            grad_tracker.load_json(grad_norms_path, max_epoch=start_epoch - 1)
+        print(f"[Resume] Restored {len(history)} epochs of training history.")
+
+    # `train_model` may be a torch.compile wrapper; checkpoints always store the raw `model`.
+    train_model: nn.Module = model
+    if config.train.compile_model and device.type == "cuda":
+        train_model = torch.compile(model)  # type: ignore[assignment]
+
     wandb_run: Any = None
     if config.wandb.enabled and not fast_dev_run:
         import wandb
@@ -407,16 +486,17 @@ def run_training(
             config=config.to_serializable_dict(),
         )
 
-    history: list[dict[str, Any]] = []
     best_ckpt_path = run_dir / "best.pt"
+    diverged = False
     latest_ckpt_path = run_dir / "latest.pt"
 
     for epoch in range(start_epoch, total_epochs + 1):
         epoch_start_time = time.perf_counter()
-        model.train()
+        train_model.train()
 
-        running_loss = 0.0
-        running_grad_norm = 0.0
+        # Accumulate on the GPU and synchronize once per epoch (a per-step `.item()` stalls the GPU).
+        running_loss = torch.zeros((), device=device, dtype=torch.float32)
+        running_grad_norm = torch.zeros((), device=device, dtype=torch.float32)
         num_steps = 0
 
         progress = tqdm(
@@ -428,13 +508,13 @@ def run_training(
             if max_train_batches is not None and step_idx >= max_train_batches:
                 break
 
-            noisy = batch["noisy"].to(device, non_blocking=True)
-            clean = batch["clean"].to(device, non_blocking=True)
+            noisy = batch["noisy"].to(device, non_blocking=True).contiguous(memory_format=memory_format)
+            clean = batch["clean"].to(device, non_blocking=True).contiguous(memory_format=memory_format)
 
             optimizer.zero_grad(set_to_none=True)
 
             with autocast_ctx:
-                predicted_clean = model(noisy)
+                predicted_clean = train_model(noisy)
                 loss = criterion(predicted_clean, clean)
 
             if grad_scaler is not None:
@@ -443,16 +523,13 @@ def run_training(
             else:
                 loss.backward()
 
-            # Record unclipped per-layer L2 gradient norms for Experiment 1 degradation analysis
-            if grad_tracker is not None:
+            # Record unclipped per-layer L2 gradient norms for Experiment 1 (sampled every N steps)
+            if grad_tracker is not None and step_idx % config.train.grad_norm_every == 0:
                 grad_tracker.update(model)
 
-            total_grad_norm = compute_total_gradient_norm(model)
-            if config.train.grad_clip_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(),
-                    max_norm=config.train.grad_clip_norm,
-                )
+            # clip_grad_norm_ returns the total (pre-clipping) norm; max_norm=inf means "measure only".
+            max_norm = config.train.grad_clip_norm if config.train.grad_clip_norm > 0.0 else math.inf
+            total_grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_norm)
 
             if grad_scaler is not None:
                 grad_scaler.step(optimizer)
@@ -460,17 +537,28 @@ def run_training(
             else:
                 optimizer.step()
 
-            loss_val = float(loss.item())
-            running_loss += loss_val
-            running_grad_norm += total_grad_norm
+            running_loss += loss.detach().float()
+            running_grad_norm += total_grad_norm.detach().float()
             num_steps += 1
-            progress.set_postfix(loss=f"{loss_val:.5f}")
+            if step_idx % 50 == 0:
+                progress.set_postfix(loss=f"{float(loss.item()):.5f}")
 
         current_lr = float(optimizer.param_groups[0]["lr"])
         scheduler.step()
 
-        train_loss = running_loss / max(1, num_steps)
-        mean_total_grad_norm = running_grad_norm / max(1, num_steps)
+        train_loss = float(running_loss.item()) / max(1, num_steps)
+        mean_total_grad_norm = float(running_grad_norm.item()) / max(1, num_steps)
+        if not math.isfinite(train_loss):
+            # Divergence of a deep plain net is itself an Exp 1 result: record it and stop cleanly.
+            diverged = True
+            print(
+                f"[Diverged] epoch {epoch}: train_loss={train_loss}. Stopping this run "
+                "(keep --lr identical across compared depths; report divergence as a result)."
+            )
+            history.append({"epoch": epoch, "lr": current_lr, "train_loss": None, "diverged": True})
+            with history_path.open("w", encoding="utf-8") as handle:
+                json.dump(history, handle, indent=2)
+            break
 
         should_validate = (
             (epoch % config.train.val_every_epochs == 0)
@@ -480,12 +568,13 @@ def run_training(
         val_metrics: dict[str, float] = {}
         if should_validate:
             val_metrics = validate_one_epoch(
-                model=model,
+                model=train_model,  # type: ignore[arg-type]
                 val_loader=val_loader,
                 criterion=criterion,
                 device=device,
                 autocast_ctx=autocast_ctx,
                 max_batches=max_val_batches,
+                memory_format=memory_format,
             )
             val_psnr = val_metrics["val_psnr"]
             is_new_best = val_psnr > best_val_psnr
@@ -543,11 +632,11 @@ def run_training(
         wandb_log_payload: dict[str, Any] = dict(epoch_record)
         if grad_tracker is not None:
             layer_means = grad_tracker.finalize_epoch(epoch)
-            grad_tracker.save_json(run_dir / "gradient_norms.json")
+            grad_tracker.save_json(grad_norms_path)
             wandb_log_payload.update(grad_tracker.to_wandb_dict(layer_means))
 
         history.append(epoch_record)
-        with (run_dir / "training_history.json").open("w", encoding="utf-8") as handle:
+        with history_path.open("w", encoding="utf-8") as handle:
             json.dump(history, handle, indent=2)
 
         if wandb_run is not None:
@@ -567,6 +656,28 @@ def run_training(
 
     if wandb_run is not None:
         wandb_run.finish()
+
+    # Completion marker used by scripts/run_queue.py to skip finished runs after a reconnect.
+    if not fast_dev_run:
+        with (run_dir / "run_summary.json").open("w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "completed": True,
+                    "diverged": diverged,
+                    "experiment_name": config.experiment_name,
+                    "model_name": config.model.name,
+                    "model_kwargs": model.get_model_kwargs(),
+                    "params_millions": param_info["params_millions"],
+                    "epochs": total_epochs,
+                    "best_val_psnr": best_val_psnr,
+                    "final_train_loss": history[-1].get("train_loss") if history else None,
+                    "total_train_time_sec": round(
+                        sum(float(r.get("epoch_time_sec", 0.0)) for r in history), 1
+                    ),
+                },
+                handle,
+                indent=2,
+            )
 
     return {
         "run_dir": run_dir,

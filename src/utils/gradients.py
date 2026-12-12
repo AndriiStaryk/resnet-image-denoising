@@ -27,15 +27,20 @@ def compute_layer_gradient_norms(
     Returns:
         Ordered dictionary mapping parameter/layer name to its scalar L2 gradient norm.
     """
-    layer_norms: dict[str, float] = {}
+    names: list[str] = []
+    norms: list[torch.Tensor] = []
     for param_name, param in model.named_parameters():
         if param.grad is None:
             continue
         if conv_weights_only and (param.ndim != 4 or not param_name.endswith(".weight")):
             continue
-        grad_norm = float(torch.linalg.vector_norm(param.grad.detach().float(), ord=2).item())
-        layer_norms[param_name] = grad_norm
-    return layer_norms
+        names.append(param_name)
+        norms.append(torch.linalg.vector_norm(param.grad.detach().float(), ord=2))
+    if not names:
+        return {}
+    # One host-device synchronization for all layers instead of one per layer.
+    values = torch.stack(norms).cpu().tolist()
+    return dict(zip(names, (float(v) for v in values)))
 
 
 def compute_total_gradient_norm(model: nn.Module) -> float:
@@ -110,6 +115,15 @@ class GradientNormTracker:
             wandb_metrics["grad_norm/last_conv"] = vals[-1]
             wandb_metrics["grad_norm/first_to_last_ratio"] = vals[0] / max(vals[-1], 1e-12)
         return wandb_metrics
+
+    def load_json(self, input_path: Path | str, max_epoch: int | None = None) -> None:
+        """Restore epoch history (e.g. after `--resume`), keeping only epochs `<= max_epoch`."""
+        resolved = Path(input_path)
+        with resolved.open("r", encoding="utf-8") as handle:
+            loaded: list[dict[str, Any]] = json.load(handle)
+        if max_epoch is not None:
+            loaded = [rec for rec in loaded if int(rec["epoch"]) <= max_epoch]
+        self.epoch_history = loaded
 
     def save_json(self, output_path: Path | str) -> Path:
         """Persist full epoch-by-epoch gradient norm history to JSON for Experiment 1 plots."""
