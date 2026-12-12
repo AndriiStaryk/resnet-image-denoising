@@ -26,7 +26,7 @@ model:
   in_channels: 3
   out_channels: 3
   hidden_channels: 64
-  depth: 18                 # Exp 1 sweep: 10, 18, 34, 50 (even depths -> identical block structure)
+  depth: 18                 # Exp 1 sweep: 10, 18, 50 (even depths -> identical block structure)
   use_batchnorm: true
 
 train:

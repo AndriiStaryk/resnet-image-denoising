@@ -392,7 +392,7 @@ def test_dataset_determinism_and_pipelines() -> None:
 
 def test_queue_dry_run() -> None:
     """Verify scripts/run_queue.py builds the expected Exp 1 job names."""
-    print("[7/7] Testing scripts/run_queue.py presets (dry run) ...")
+    print("[7/8] Testing scripts/run_queue.py presets (dry run) ...")
     sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
     import run_queue
 
@@ -400,8 +400,52 @@ def test_queue_dry_run() -> None:
     names = [job.name for job in jobs]
     assert "exp1_plain10_s25" in names and "exp1_resnetlocal50_s25_seed43" in names, names
     assert all("--no-global-residual" in job.train_args for job in jobs if "resnetlocal" in job.name)
-    assert len(run_queue.build_jobs("exp2_m1", [18], [42])) == 3
+    exp2 = run_queue.build_jobs("exp2", [18], [42])
+    assert [job.name for job in exp2] == [
+        "exp2_plain18_blind", "exp2_dncnn18_blind", "exp2_resnet18_blind",
+        "exp2_resunet_blind", "exp2_nafnet_blind",
+    ]
+    exp4 = run_queue.build_jobs("exp4", [18], [42])
+    assert sum(job.train_args is None for job in exp4) == 5  # zero-shot eval-only jobs
+    assert all(job.eval_weights == "latest.pt" for job in exp4 if job.train_args is not None)
+    depths = list(run_queue.DEFAULT_DEPTHS)
+    lane_a = {job.name for job in run_queue.build_jobs("lane_a", depths, [42])}
+    lane_b = {job.name for job in run_queue.build_jobs("lane_b", depths, [42])}
+    everything = {job.name for job in run_queue.build_jobs("all", depths, [42])}
+    assert not (lane_a & lane_b) and (lane_a | lane_b) == everything and len(everything) == 34
+    assert "exp1_dncnn50_s25" in lane_a and "exp1_resnet50_s25" in lane_b
     print("      PASS: queue presets verified.")
+
+
+def test_export_visuals() -> None:
+    """Verify scripts/export_visuals.py writes images, maps and metrics for a dummy checkpoint."""
+    print("[8/8] Testing scripts/export_visuals.py on dummy data ...")
+    import export_visuals as ev
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        clean_dir, paired_dir = _create_dummy_png_datasets(tmp_root, num_images=4, size=48)
+        ckpt_root = tmp_root / "ckpts"
+        model = build_model("dncnn", depth=5, hidden_channels=8)
+        save_checkpoint(ckpt_root / "exp2_dncnn18_blind" / "best.pt", "dncnn", model, 1, 20.0)
+        save_checkpoint(ckpt_root / "exp4_finetune_dncnn18" / "latest.pt", "dncnn", model, 1, 20.0)
+        groups = [
+            ev.VisualGroup("exp2_synthetic", str(clean_dir), 25.0, ["exp2_dncnn18_blind", "missing_run"]),
+            ev.VisualGroup("exp4_sidd", str(paired_dir), None, ["exp4_finetune_dncnn18"]),
+            ev.VisualGroup("phone", str(clean_dir), None, ["exp4_finetune_dncnn18"], unpaired=True, max_side=32),
+        ]
+        out_dir = tmp_root / "visuals"
+        index = ev.export_visuals(groups, ckpt_root, tmp_root, out_dir, images_per_set=2,
+                                  device="cpu", with_bm3d=False)
+        assert len(index) == 2 + 2 + 4, len(index)
+        first = out_dir / index[0]["dir"]
+        for name in ("clean.png", "noisy.png", "exp2_dncnn18_blind.png",
+                     "exp2_dncnn18_blind_noise.npy", "exp2_dncnn18_blind_err.npy", "metrics.json"):
+            assert (first / name).is_file(), name
+        phone_dir = out_dir / index[-1]["dir"]
+        assert not (phone_dir / "clean.png").exists()
+        assert np.load(phone_dir / "exp4_finetune_dncnn18_noise.npy").shape == (32, 32, 3)
+    print("      PASS: visual export verified.")
 
 
 def main() -> None:
@@ -415,6 +459,7 @@ def main() -> None:
     test_checkpoint_contract()
     test_dataset_determinism_and_pipelines()
     test_queue_dry_run()
+    test_export_visuals()
     print("=" * 72)
     print("ALL SMOKE TESTS PASSED SUCCESSFULLY!")
     print("=" * 72)

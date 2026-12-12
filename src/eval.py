@@ -381,7 +381,8 @@ def main() -> None:
         model_name = args.model
         extra_kwargs: dict[str, Any] = {}
         if model_name.strip().lower() == "bm3d":
-            extra_kwargs["default_sigma"] = args.sigma
+            # Paired real noise: sigma <= 0 makes BM3D estimate the noise level per image.
+            extra_kwargs["default_sigma"] = args.sigma if args.noise_mode == "fixed" else 0.0
         model = build_model(model_name, **extra_kwargs)
 
     latency_res: Optional[tuple[int, int, int]] = (

@@ -57,7 +57,7 @@ class ResNetDenoiser(BaseDenoiser):
       - `tail`: 1 `Conv2d` (`hidden_channels -> out_channels`)
       - Output: $\\hat{x} = y - R(y)$ if `global_residual` else $\\hat{x} = F(y)$.
 
-    Even depths (10, 18, 34, 50, ...) are recommended for Exp 1 so that every depth has exactly the
+    Even depths (10, 18, 50, ...) are recommended for Exp 1 so that every depth has exactly the
     same structure (only residual blocks). Odd depths add one plain layer, never an extra shortcut.
     """
 
