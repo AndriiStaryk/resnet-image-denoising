@@ -1,14 +1,17 @@
-# Default configuration for ResNet Image Denoising experiments (Colab L4 GPU defaults)
+# Default configuration for ResNet Image Denoising experiments (Colab L4 / A100 defaults)
 
-experiment_name: "exp1_resnet17_sigma25"
+experiment_name: "exp1_resnet18_sigma25"
 seed: 42
 
 data:
   data_root: "/content/data"
   train_dir: "/content/data/DIV2K/train"
-  val_dir: "/content/data/CBSD68"
+  # Held-out validation (best.pt selection). Never use a test benchmark (CBSD68/Kodak24/Urban100) here!
+  val_dir: "/content/data/DIV2K/val"
+  val_crop_size: 256        # Center crop for validation images (null = full resolution)
+  val_max_images: 40        # First N validation images (null = all 100)
   patch_size: 128
-  patches_per_image: 8
+  patches_per_image: 16     # 800 images * 16 / 32 = 400 steps per epoch -> 20k steps for 50 epochs
   noise_mode: "fixed"       # Options: "fixed", "blind", "paired"
   sigma: 25.0               # Used when noise_mode == "fixed" (on [0, 255] intensity scale)
   sigma_min: 5.0            # Used when noise_mode == "blind"
@@ -16,13 +19,14 @@ data:
   batch_size: 32
   num_workers: 4
   pin_memory: true
+  cache_in_ram: true        # Decode images once into RAM (~7 GB for DIV2K). Essential for GPU utilization.
 
 model:
   name: "resnet_denoiser"   # Options: "plain_cnn", "dncnn", "resnet_denoiser", "res_unet", "nafnet_lite", "bm3d"
   in_channels: 3
   out_channels: 3
   hidden_channels: 64
-  depth: 17                 # Supported standard depths for Exp 1: 8, 17, 26
+  depth: 18                 # Exp 1 sweep: 10, 18, 34, 50 (even depths -> identical block structure)
   use_batchnorm: true
 
 train:
@@ -34,11 +38,14 @@ train:
   ssim_weight: 0.1          # Weight for (1 - SSIM) when loss_name == "l1_ssim"
   charbonnier_eps: 1.0e-3   # Epsilon for Charbonnier loss
   grad_clip_norm: 1.0
-  mixed_precision: "bfloat16" # Options: "bfloat16", "float16", "none"
+  mixed_precision: "bfloat16" # Options: "bfloat16" (L4/A100), "float16" (T4), "none"
   checkpoint_dir: "/content/drive/MyDrive/resnet-image-denoising/checkpoints"
-  save_every_epochs: 5
+  save_every_epochs: 0      # 0 = keep only best.pt + latest.pt
   val_every_epochs: 1
-  log_grad_norms: false     # Enable true for Experiment 1 (tracks per-layer L2 gradient norms)
+  log_grad_norms: false     # Enable for Experiment 1 (per-layer L2 gradient norms)
+  grad_norm_every: 20       # Sample per-layer gradient norms every N steps (avoids GPU sync every step)
+  channels_last: true
+  compile_model: false
 
 wandb:
   enabled: false

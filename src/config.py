@@ -23,9 +23,11 @@ class DataConfig:
 
     data_root: Path = Path("/content/data")
     train_dir: Path = Path("/content/data/DIV2K/train")
-    val_dir: Path = Path("/content/data/CBSD68")
+    # Held-out validation set used for `best.pt` selection. Must NOT be a test benchmark
+    # (CBSD68 / Kodak24 / Urban100), otherwise test numbers are optimistically biased.
+    val_dir: Path = Path("/content/data/DIV2K/val")
     patch_size: int = 128
-    patches_per_image: int = 8
+    patches_per_image: int = 16
     noise_mode: NoiseMode = "fixed"
     sigma: float = 25.0
     sigma_min: float = 5.0
@@ -33,6 +35,12 @@ class DataConfig:
     batch_size: int = 32
     num_workers: int = 4
     pin_memory: bool = True
+    # Validation: center crop size (None = full resolution) and number of images (None = all).
+    val_crop_size: Optional[int] = 256
+    val_max_images: Optional[int] = 40
+    # Decode all train/val images once into a uint8 RAM cache (~7 GB for DIV2K-train).
+    # Disable with `--no-ram-cache` on low-RAM runtimes; training will then be CPU-bound.
+    cache_in_ram: bool = True
 
     def __post_init__(self) -> None:
         self.data_root = Path(self.data_root)
@@ -53,6 +61,10 @@ class DataConfig:
             raise ValueError(f"batch_size must be positive, got {self.batch_size}.")
         if self.sigma < 0.0:
             raise ValueError(f"sigma must be non-negative, got {self.sigma}.")
+        if self.val_crop_size is not None and self.val_crop_size <= 0:
+            self.val_crop_size = None
+        if self.val_max_images is not None and self.val_max_images <= 0:
+            self.val_max_images = None
         if self.sigma_min < 0.0 or self.sigma_max < self.sigma_min:
             raise ValueError(
                 f"Invalid blind noise range [{self.sigma_min}, {self.sigma_max}]."
@@ -100,9 +112,12 @@ class TrainConfig:
     checkpoint_dir: Path = Path(
         "/content/drive/MyDrive/resnet-image-denoising/checkpoints"
     )
-    save_every_epochs: int = 5
+    save_every_epochs: int = 0  # 0 = keep only best.pt + latest.pt (saves Drive space)
     val_every_epochs: int = 1
     log_grad_norms: bool = False
+    grad_norm_every: int = 20  # Record per-layer gradient norms every N optimizer steps.
+    channels_last: bool = True  # NHWC memory format: faster cuDNN convs on Ampere/Ada GPUs.
+    compile_model: bool = False  # Optional `torch.compile` (slower start-up, faster steps).
 
     def __post_init__(self) -> None:
         self.checkpoint_dir = Path(self.checkpoint_dir)
@@ -115,6 +130,8 @@ class TrainConfig:
                 f"Invalid mixed_precision '{self.mixed_precision}'. "
                 f"Must be one of {VALID_PRECISION_MODES}."
             )
+        if self.grad_norm_every <= 0:
+            raise ValueError(f"grad_norm_every must be positive, got {self.grad_norm_every}.")
         if self.epochs <= 0:
             raise ValueError(f"epochs must be positive, got {self.epochs}.")
         if self.learning_rate <= 0.0:

@@ -38,16 +38,27 @@ class ResidualBlock(nn.Module):
 
 
 class ResNetDenoiser(BaseDenoiser):
-    """Deep Residual Denoiser with **local identity shortcuts + global noise subtraction**.
+    """Deep Residual Denoiser with **local identity shortcuts** and optional **global noise subtraction**.
 
-    Designed for controlled comparison against `PlainCNN` and `DnCNN` at identical depths
-    (e.g., `depth` in `{8, 17, 26}`) with exact `Conv2d` count and parameter parity:
-      - `head`: 1 `Conv2d` (`in_channels -> hidden_channels`)
-      - `res_blocks`: `(depth - 2) // 2` two-conv `ResidualBlock`s
-      - `post_block_conv`: 1 `Conv2d` when `(depth - 2)` is odd (e.g., `depth = 17` -> 7 blocks + 1 conv),
-        followed by a feature-space skip connection `head_features + body_features`
-      - `tail`: 1 `Conv2d` (`hidden_channels -> out_channels`) predicting $R(y)$
-      - Global restoration: $\\hat{x} = y - R(y)$.
+    Designed for a controlled 2x2 comparison at identical depth and parameter count:
+
+    |                        | no local skips | local skips                                  |
+    |------------------------|----------------|----------------------------------------------|
+    | direct prediction      | `PlainCNN`     | `ResNetDenoiser(global_residual=False)`      |
+    | global residual y-R(y) | `DnCNN`        | `ResNetDenoiser(global_residual=True)`       |
+
+    `PlainCNN` vs `ResNetDenoiser(global_residual=False)` is the exact setting of He et al. (2015):
+    the same target, the same layers, the only difference being identity shortcuts.
+
+    Layout for `depth = D` (exactly `D` `Conv2d` layers, parameter parity with `PlainCNN(D)`):
+      - `head`: 1 `Conv2d` (`in_channels -> hidden_channels`) + ReLU
+      - `pre_block_conv`: 1 plain Conv-BN-ReLU layer only when `D - 2` is odd (e.g. `D = 17`)
+      - `res_blocks`: `(D - 2) // 2` two-conv `ResidualBlock`s (`out = ReLU(x + F(x))`)
+      - `tail`: 1 `Conv2d` (`hidden_channels -> out_channels`)
+      - Output: $\\hat{x} = y - R(y)$ if `global_residual` else $\\hat{x} = F(y)$.
+
+    Even depths (10, 18, 34, 50, ...) are recommended for Exp 1 so that every depth has exactly the
+    same structure (only residual blocks). Odd depths add one plain layer, never an extra shortcut.
     """
 
     def __init__(
@@ -55,13 +66,14 @@ class ResNetDenoiser(BaseDenoiser):
         in_channels: int = 3,
         out_channels: int = 3,
         hidden_channels: int = 64,
-        depth: int = 17,
+        depth: int = 18,
         use_batchnorm: bool = True,
+        global_residual: bool = True,
     ) -> None:
         super().__init__()
         if depth < 4:
             raise ValueError(f"ResNetDenoiser depth must be >= 4, got {depth}.")
-        if in_channels != out_channels:
+        if global_residual and in_channels != out_channels:
             raise ValueError(
                 f"ResNetDenoiser global residual subtraction requires in_channels == out_channels, "
                 f"got {in_channels} vs {out_channels}."
@@ -72,6 +84,7 @@ class ResNetDenoiser(BaseDenoiser):
         self.hidden_channels = int(hidden_channels)
         self.depth = int(depth)
         self.use_batchnorm = bool(use_batchnorm)
+        self.global_residual = bool(global_residual)
 
         self.head = nn.Sequential(
             nn.Conv2d(self.in_channels, self.hidden_channels, kernel_size=3, padding=1, bias=True),
@@ -80,18 +93,11 @@ class ResNetDenoiser(BaseDenoiser):
 
         num_inner_convs = self.depth - 2
         num_res_blocks = num_inner_convs // 2
-        has_odd_fusion_conv = (num_inner_convs % 2) == 1
+        has_extra_plain_conv = (num_inner_convs % 2) == 1
 
-        self.res_blocks = nn.Sequential(
-            *[
-                ResidualBlock(self.hidden_channels, use_batchnorm=self.use_batchnorm)
-                for _ in range(num_res_blocks)
-            ]
-        )
-
-        self.post_block_conv: Optional[nn.Module]
-        if has_odd_fusion_conv:
-            fusion_layers: list[nn.Module] = [
+        self.pre_block_conv: Optional[nn.Module]
+        if has_extra_plain_conv:
+            extra_layers: list[nn.Module] = [
                 nn.Conv2d(
                     self.hidden_channels,
                     self.hidden_channels,
@@ -101,10 +107,18 @@ class ResNetDenoiser(BaseDenoiser):
                 )
             ]
             if self.use_batchnorm:
-                fusion_layers.append(nn.BatchNorm2d(self.hidden_channels))
-            self.post_block_conv = nn.Sequential(*fusion_layers)
+                extra_layers.append(nn.BatchNorm2d(self.hidden_channels))
+            extra_layers.append(nn.ReLU(inplace=True))
+            self.pre_block_conv = nn.Sequential(*extra_layers)
         else:
-            self.post_block_conv = None
+            self.pre_block_conv = None
+
+        self.res_blocks = nn.Sequential(
+            *[
+                ResidualBlock(self.hidden_channels, use_batchnorm=self.use_batchnorm)
+                for _ in range(num_res_blocks)
+            ]
+        )
 
         self.tail = nn.Conv2d(
             self.hidden_channels,
@@ -121,14 +135,16 @@ class ResNetDenoiser(BaseDenoiser):
         noisy_image: torch.Tensor,
         sigma: Optional[float] = None,
     ) -> torch.Tensor:
-        """Predict residual noise $R(y)$ via local + feature skip paths and return $\\hat{x} = y - R(y)$."""
+        """Run head -> (plain layer) -> residual blocks -> tail; subtract from input if `global_residual`."""
         del sigma
-        head_features = self.head(noisy_image)
-        body_features = self.res_blocks(head_features)
-        if self.post_block_conv is not None:
-            body_features = head_features + self.post_block_conv(body_features)
-        predicted_noise = self.tail(body_features)
-        return noisy_image - predicted_noise
+        features = self.head(noisy_image)
+        if self.pre_block_conv is not None:
+            features = self.pre_block_conv(features)
+        features = self.res_blocks(features)
+        output = self.tail(features)
+        if self.global_residual:
+            return noisy_image - output
+        return output
 
     def get_model_kwargs(self) -> dict[str, Any]:
         return {
@@ -137,4 +153,5 @@ class ResNetDenoiser(BaseDenoiser):
             "hidden_channels": self.hidden_channels,
             "depth": self.depth,
             "use_batchnorm": self.use_batchnorm,
+            "global_residual": self.global_residual,
         }

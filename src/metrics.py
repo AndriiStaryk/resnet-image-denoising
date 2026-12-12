@@ -62,7 +62,12 @@ def compute_ssim(
     target: torch.Tensor,
     data_range: float = 1.0,
 ) -> float:
-    """Compute mean per-image Structural Similarity Index (SSIM) using `scikit-image`."""
+    """Compute mean per-image SSIM using `scikit-image` with the standard Wang et al. (2004) protocol.
+
+    Gaussian weighting (sigma=1.5, 11x11 window) and population covariance, i.e. the settings
+    used by the reference MATLAB implementation and most denoising papers, so numbers are
+    comparable with published tables. Very small images (< 11 px) fall back to a uniform window.
+    """
     pred_4d = _ensure_4d_bchw(prediction).detach().float()
     targ_4d = _ensure_4d_bchw(target).detach().float()
     if pred_4d.shape != targ_4d.shape:
@@ -81,14 +86,25 @@ def compute_ssim(
             pred_hwc = np.transpose(pred_np[idx], (1, 2, 0))
             targ_hwc = np.transpose(targ_np[idx], (1, 2, 0))
             min_side = min(pred_hwc.shape[0], pred_hwc.shape[1])
-            win_size = min(7, min_side if min_side % 2 == 1 else max(1, min_side - 1))
-            score = skimage_ssim(
-                targ_hwc,
-                pred_hwc,
-                data_range=data_range,
-                channel_axis=-1,
-                win_size=win_size,
-            )
+            if min_side >= 11:
+                score = skimage_ssim(
+                    targ_hwc,
+                    pred_hwc,
+                    data_range=data_range,
+                    channel_axis=-1,
+                    gaussian_weights=True,
+                    sigma=1.5,
+                    use_sample_covariance=False,
+                )
+            else:
+                win_size = min_side if min_side % 2 == 1 else max(1, min_side - 1)
+                score = skimage_ssim(
+                    targ_hwc,
+                    pred_hwc,
+                    data_range=data_range,
+                    channel_axis=-1,
+                    win_size=win_size,
+                )
             ssim_values.append(float(score))
         return float(sum(ssim_values) / len(ssim_values))
     except ImportError:
@@ -191,7 +207,17 @@ def compute_gflops(
     input_resolution: tuple[int, int, int] = (3, 256, 256),
     device: torch.device | str = "cpu",
 ) -> Optional[float]:
-    """Estimate model GFLOPs (GMACs via `thop.profile`) without mutating `model` buffers."""
+    """Estimate model GFLOPs as `2 x GMACs` (one multiply-accumulate = 2 FLOPs)."""
+    gmacs = compute_gmacs(model, input_resolution=input_resolution, device=device)
+    return None if gmacs is None else 2.0 * gmacs
+
+
+def compute_gmacs(
+    model: BaseDenoiser,
+    input_resolution: tuple[int, int, int] = (3, 256, 256),
+    device: torch.device | str = "cpu",
+) -> Optional[float]:
+    """Estimate model GMACs via `thop.profile` without mutating `model` buffers."""
     global _WARNED_MISSING_THOP
     if not getattr(model, "is_trainable", True):
         return 0.0

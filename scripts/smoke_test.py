@@ -74,7 +74,7 @@ def _create_dummy_png_datasets(base_dir: Path, num_images: int = 4, size: int = 
 
 
 def test_models_and_depth_parity() -> None:
-    """Verify forward passes on odd resolutions and parameter parity across depths 8, 17, 26."""
+    """Verify forward passes on odd resolutions and parameter parity (2x2 design) across depths."""
     print("[1/6] Testing model registry, forward passes, and Exp 1 parameter parity ...")
     registered = list_registered_models()
     expected_models = {"bm3d", "dncnn", "nafnet_lite", "plain_cnn", "res_unet", "resnet_denoiser"}
@@ -85,21 +85,29 @@ def test_models_and_depth_parity() -> None:
     # Odd spatial dimensions (33x47) stress-test multi-scale padding/unpadding (like CBSD68 481x321)
     dummy_odd = torch.rand(2, 3, 33, 47)
 
-    for depth in (8, 17, 26):
+    for depth in (8, 10, 17, 18, 34):
         plain = build_model("plain_cnn", depth=depth, hidden_channels=16)
         dncnn = build_model("dncnn", depth=depth, hidden_channels=16)
         resnet = build_model("resnet_denoiser", depth=depth, hidden_channels=16)
-
-        plain_params = count_parameters(plain)["total_params"]
-        dncnn_params = count_parameters(dncnn)["total_params"]
-        resnet_params = count_parameters(resnet)["total_params"]
-
-        assert plain_params == dncnn_params == resnet_params, (
-            f"Parameter parity violated at depth={depth}: "
-            f"PlainCNN={plain_params}, DnCNN={dncnn_params}, ResNetDenoiser={resnet_params}"
+        resnet_local = build_model(
+            "resnet_denoiser", depth=depth, hidden_channels=16, global_residual=False
         )
 
-        for name, net in (("plain_cnn", plain), ("dncnn", dncnn), ("resnet_denoiser", resnet)):
+        param_counts = {
+            name: count_parameters(net)["total_params"]
+            for name, net in (
+                ("plain", plain), ("dncnn", dncnn), ("resnet", resnet), ("resnet_local", resnet_local)
+            )
+        }
+        assert len(set(param_counts.values())) == 1, (
+            f"Parameter parity violated at depth={depth}: {param_counts}"
+        )
+        num_convs = sum(1 for m in resnet.modules() if isinstance(m, torch.nn.Conv2d))
+        assert num_convs == depth, f"ResNetDenoiser depth={depth} has {num_convs} convs"
+
+        for name, net in (
+            ("plain_cnn", plain), ("dncnn", dncnn), ("resnet_denoiser", resnet), ("resnet_local", resnet_local)
+        ):
             out = net(dummy_odd)
             noise_map = net.predict_noise_map(dummy_odd)
             assert out.shape == dummy_odd.shape, f"{name}-{depth} shape mismatch: {out.shape}"
@@ -226,6 +234,21 @@ def test_dataset_determinism_and_pipelines() -> None:
             "Validation synthetic noise must be bit-identical across separate Dataset reads!"
         )
 
+        # RAM cache must return exactly the same samples as reading from disk.
+        val_ds_cached = DenoisingDataset(
+            root_dir=clean_dir, noise_mode="fixed", sigma=25.0, is_train=False,
+            patch_size=None, seed=99, cache_in_ram=True,
+        )
+        assert torch.equal(val_ds_cached[2]["noisy"], sample_a["noisy"])
+        assert torch.equal(val_ds_cached[2]["clean"], sample_a["clean"])
+
+        # Validation subset + center crop (DIV2K-val style).
+        val_crop_ds = DenoisingDataset(
+            root_dir=clean_dir, noise_mode="fixed", sigma=25.0, is_train=False,
+            patch_size=48, seed=99, max_images=3, cache_in_ram=True,
+        )
+        assert len(val_crop_ds) == 3 and val_crop_ds[0]["clean"].shape == (3, 48, 48)
+
         blind_train_ds = DenoisingDataset(
             root_dir=clean_dir,
             noise_mode="blind",
@@ -248,6 +271,7 @@ def test_dataset_determinism_and_pipelines() -> None:
             noise_mode="paired",
             is_train=True,
             patch_size=32,
+            cache_in_ram=True,
         )
         paired_item = paired_ds[0]
         assert isinstance(paired_item["noisy"], torch.Tensor)
@@ -277,6 +301,7 @@ def test_dataset_determinism_and_pipelines() -> None:
                 hidden_channels=16,
                 depth=8,
                 use_batchnorm=True,
+                extra_kwargs={"global_residual": False},
             ),
             train=TrainConfig(
                 epochs=1,
@@ -297,6 +322,27 @@ def test_dataset_determinism_and_pipelines() -> None:
         assert best_ckpt.is_file(), "train.py did not create best.pt checkpoint!"
         assert (Path(train_summary["run_dir"]) / "gradient_norms.json").is_file()
         print("      PASS: `train.py` fast-dev-run completed and saved checkpoints.")
+
+        print("[5b/6] Testing full 2-epoch run + --resume keeps earlier history ...")
+        exp_cfg.experiment_name = "smoke_resume"
+        exp_cfg.data.val_crop_size = 32
+        exp_cfg.data.cache_in_ram = True
+        exp_cfg.train.epochs = 2
+        run_training(config=exp_cfg, device=torch.device("cpu"))
+        run_dir = ckpt_dir / "smoke_resume"
+        summary_json = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+        assert summary_json["completed"] and not summary_json["diverged"]
+        # Simulate a disconnect after epoch 1: resume from an epoch-1 checkpoint with 3 total epochs.
+        ckpt_e1 = load_checkpoint(run_dir / "latest.pt")
+        ckpt_e1["epoch"] = 1
+        torch.save(ckpt_e1, run_dir / "epoch1.pt")
+        exp_cfg.train.epochs = 3
+        run_training(config=exp_cfg, device=torch.device("cpu"), resume_path=run_dir / "epoch1.pt")
+        history = json.loads((run_dir / "training_history.json").read_text(encoding="utf-8"))
+        assert [rec["epoch"] for rec in history] == [1, 2, 3], history
+        grads = json.loads((run_dir / "gradient_norms.json").read_text(encoding="utf-8"))
+        assert [rec["epoch"] for rec in grads] == [1, 2, 3], [rec["epoch"] for rec in grads]
+        print("      PASS: resume preserves training_history.json and gradient_norms.json.")
 
         print("[6/6] Testing `src/eval.py` metrics & JSON report pipeline ...")
         eval_model, _ = load_model_from_checkpoint(best_ckpt, device="cpu")
@@ -332,6 +378,7 @@ def test_dataset_determinism_and_pipelines() -> None:
         assert isinstance(summary["ssim"], float) and -1.0 <= summary["ssim"] <= 1.0
         assert summary["total_params"] > 0
         assert isinstance(summary["latency_1080p_ms"], float) and summary["latency_1080p_ms"] > 0.0
+        assert abs(summary["gflops"] - 2.0 * summary["gmacs"]) < 1e-3
 
         # Direct sanity check on PSNR/SSIM metric functions
         identical = torch.rand(1, 3, 32, 32)
@@ -341,6 +388,20 @@ def test_dataset_determinism_and_pipelines() -> None:
             f"      PASS: `src/eval.py` pipeline verified "
             f"(PSNR={summary['psnr_db']:.2f} dB, SSIM={summary['ssim']:.4f})."
         )
+
+
+def test_queue_dry_run() -> None:
+    """Verify scripts/run_queue.py builds the expected Exp 1 job names."""
+    print("[7/7] Testing scripts/run_queue.py presets (dry run) ...")
+    sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+    import run_queue
+
+    jobs = run_queue.build_jobs("exp1a", [10, 50], [42, 43])
+    names = [job.name for job in jobs]
+    assert "exp1_plain10_s25" in names and "exp1_resnetlocal50_s25_seed43" in names, names
+    assert all("--no-global-residual" in job.train_args for job in jobs if "resnetlocal" in job.name)
+    assert len(run_queue.build_jobs("exp2_m1", [18], [42])) == 3
+    print("      PASS: queue presets verified.")
 
 
 def main() -> None:
@@ -353,6 +414,7 @@ def main() -> None:
     test_losses_and_gradients()
     test_checkpoint_contract()
     test_dataset_determinism_and_pipelines()
+    test_queue_dry_run()
     print("=" * 72)
     print("ALL SMOKE TESTS PASSED SUCCESSFULLY!")
     print("=" * 72)
