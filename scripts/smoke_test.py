@@ -445,6 +445,28 @@ def test_export_visuals() -> None:
         phone_dir = out_dir / index[-1]["dir"]
         assert not (phone_dir / "clean.png").exists()
         assert np.load(phone_dir / "exp4_finetune_dncnn18_noise.npy").shape == (32, 32, 3)
+
+        # Own-photo demo: blind Exp 2 models, real (no GT) + synthetic-noise (photo = GT) variants.
+        phone_groups = [g for g in ev.default_groups(clean_dir, clean_dir, 25.0) if g.name == "phone"]
+        for group in phone_groups:
+            group.max_side = 32
+            assert all(r.startswith("exp2_") or r == "bm3d" for r in group.runs)
+        assert [g.sigma for g in phone_groups] == [None, 25.0]
+        index = ev.export_visuals(phone_groups, ckpt_root, tmp_root, out_dir / "phone_only", images_per_set=2,
+                                  device="cpu", with_bm3d=False)
+        real = [e for e in index if e["set"].endswith("_real")]
+        synthetic = [e for e in index if e["set"].endswith("_s25")]
+        assert len(real) == len(synthetic) == 4, index
+        syn_dir = out_dir / "phone_only" / synthetic[0]["dir"]
+        assert (syn_dir / "clean.png").is_file() and (syn_dir / "exp2_dncnn18_blind.png").is_file()
+        assert "psnr_db" in json.loads((syn_dir / "metrics.json").read_text())["exp2_dncnn18_blind"]
+        assert not (out_dir / "phone_only" / real[0]["dir"] / "clean.png").exists()
+
+        # Exporting only one group later must not drop the other groups from index.json.
+        ev.export_visuals(phone_groups[:1], ckpt_root, tmp_root, out_dir / "phone_only", images_per_set=2,
+                          device="cpu", with_bm3d=False)
+        merged = json.loads((out_dir / "phone_only" / "index.json").read_text())
+        assert len(merged) == 8 and len({e["dir"] for e in merged}) == 8, len(merged)
     print("      PASS: visual export verified.")
 
 

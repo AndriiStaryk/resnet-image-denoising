@@ -16,11 +16,17 @@ Groups exported by default:
   exp2_synthetic   Exp 2 blind models + BM3D on CBSD68 (s25, s50), Kodak24 (s25), Urban100 (s25)
   exp3_losses      ResNet-18 trained with MSE / Charbonnier / L1+SSIM on CBSD68 (s25)
   exp4_sidd        zero-shot (DIV2K) vs fine-tuned (SIDD) models + BM3D on SIDD val
-  phone            fine-tuned models + BM3D on your own photos (`--phone-dir`, center crop)
+  phone            Exp 2 blind models + BM3D on photos (center crop 1024):
+                   `--phone-dir`: noisy photos as-is (real camera noise, no ground truth);
+                   `--phone-clean-dir`: clean photos + synthetic noise `--phone-sigma` (photo = ground
+                   truth, so PSNR is available)
 
 Usage:
   python scripts/export_visuals.py
   python scripts/export_visuals.py --phone-dir /content/drive/MyDrive/phone_photos --images-per-set 4
+  python scripts/export_visuals.py --only-group phone --phone-dir <noisy_photos> --phone-clean-dir <clean_photos>
+
+index.json is merged with the existing one, so exporting one group later keeps the others.
 """
 
 from __future__ import annotations
@@ -60,7 +66,11 @@ class VisualGroup:
     max_side: Optional[int] = None  # center crop for big unpaired photos
 
 
-def default_groups(phone_dir: Optional[Path]) -> list[VisualGroup]:
+def default_groups(
+    phone_dir: Optional[Path],
+    phone_clean_dir: Optional[Path] = None,
+    phone_sigma: float = 50.0,
+) -> list[VisualGroup]:
     exp2_runs = [f"exp2_{key}_blind" for key in EXP2_KEYS] + ["bm3d"]
     groups = [
         VisualGroup("exp2_synthetic", "CBSD68", 25.0, exp2_runs),
@@ -82,16 +92,13 @@ def default_groups(phone_dir: Optional[Path]) -> list[VisualGroup]:
             + ["bm3d"],
         ),
     ]
+    # No SIDD fine-tunes exist (Exp 4 dropped), so the photo demo uses the blind Exp 2 models.
+    phone_runs = [f"exp2_{key}_blind" for key in EXP2_KEYS] + ["bm3d"]
     if phone_dir is not None:
+        groups.append(VisualGroup("phone", str(phone_dir), None, phone_runs, unpaired=True, max_side=1024))
+    if phone_clean_dir is not None and phone_sigma > 0:
         groups.append(
-            VisualGroup(
-                "phone",
-                str(phone_dir),
-                None,
-                [f"exp4_finetune_{key}" for key in EXP2_KEYS] + ["bm3d"],
-                unpaired=True,
-                max_side=1024,
-            )
+            VisualGroup("phone", str(phone_clean_dir), phone_sigma, phone_runs, unpaired=True, max_side=1024)
         )
     return groups
 
@@ -177,10 +184,16 @@ def export_visuals(
             continue
 
         samples: list[tuple[str, torch.Tensor, Optional[torch.Tensor], Optional[float]]] = []
-        if group.unpaired:
+        if group.unpaired and group.sigma is None:
             sigma_tag = "real"
             for stem, noisy in _load_unpaired(dataset_path, group.max_side):
                 samples.append((stem, noisy, None, None))
+        elif group.unpaired:
+            # The photo itself is the reference; add the same kind of AWGN as in the benchmarks.
+            for photo_idx, (stem, photo) in enumerate(_load_unpaired(dataset_path, group.max_side)):
+                generator = torch.Generator().manual_seed(seed + photo_idx)
+                noise = torch.randn(photo.shape, generator=generator) * (group.sigma / 255.0)
+                samples.append((stem, photo + noise, photo, group.sigma))
         else:
             dataset = DenoisingDataset(
                 root_dir=dataset_path,
@@ -248,7 +261,15 @@ def export_visuals(
             print(f"[visuals] {group.name}/{set_name}/{stem}: {len(exported_runs)} model(s)")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    with (out_dir / "index.json").open("w", encoding="utf-8") as handle:
+    # Merge with an earlier export so that re-exporting one group (e.g. --only-group phone)
+    # does not drop the entries of the others.
+    index_path = out_dir / "index.json"
+    if index_path.is_file():
+        with index_path.open("r", encoding="utf-8") as handle:
+            previous = json.load(handle)
+        new_dirs = {entry["dir"] for entry in index}
+        index = [entry for entry in previous if entry.get("dir") not in new_dirs] + index
+    with index_path.open("w", encoding="utf-8") as handle:
         json.dump(index, handle, indent=2)
     print(f"[visuals] Exported {len(index)} image set(s) to {out_dir}")
     return index
@@ -259,14 +280,17 @@ def main() -> None:
     parser.add_argument("--ckpt-root", type=Path, default=DRIVE_ROOT / "checkpoints")
     parser.add_argument("--out-dir", type=Path, default=DRIVE_ROOT / "results" / "visuals")
     parser.add_argument("--data-root", type=Path, default=Path("/content/data"))
-    parser.add_argument("--phone-dir", type=Path, default=None, help="Folder with your own noisy photos.")
+    parser.add_argument("--phone-dir", type=Path, default=None, help="Folder with noisy photos (real noise).")
+    parser.add_argument("--phone-clean-dir", type=Path, default=None,
+                        help="Folder with clean photos; synthetic noise --phone-sigma is added to them.")
+    parser.add_argument("--phone-sigma", type=float, default=50.0, help="Synthetic noise for --phone-clean-dir.")
     parser.add_argument("--images-per-set", type=int, default=3)
     parser.add_argument("--no-bm3d", action="store_true", help="Skip BM3D (slow on large images).")
     parser.add_argument("--only-group", type=str, default=None, help="e.g. exp2_synthetic")
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
 
-    groups = default_groups(args.phone_dir)
+    groups = default_groups(args.phone_dir, args.phone_clean_dir, args.phone_sigma)
     if args.only_group:
         groups = [g for g in groups if g.name == args.only_group]
     export_visuals(
